@@ -1,0 +1,8 @@
+﻿# build/output
+build*/
+*.exe
+*.pdb
+*.obj
+*.mpq
+*.log
+.vs/
