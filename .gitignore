@@ -6,3 +6,7 @@ build*/
 *.mpq
 *.log
 .vs/
+
+# Diablo original data (do not commit)
+DIABDAT.MPQ
+
