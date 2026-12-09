@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 #include <cstdio>
+#include <string_view>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -33,6 +34,7 @@
 #include "player.h"
 #include "plrmsg.h"
 #include "towners.h"
+#include "utils/algorithm/container.hpp"
 #include "utils/file_util.h"
 #include "utils/paths.h"
 #include "utils/str_cat.hpp"
@@ -67,6 +69,8 @@ std::atomic<bool> g_busy { false };
 std::string g_activeNpc = "Deckard Cain";
 _talker_id g_activeNpcId = TOWN_STORY;
 std::string g_status;
+/** Last NPC response shown in FreeChat until the player presses Enter. */
+std::string g_pendingReply;
 
 std::string ToLowerAscii(std::string s)
 {
@@ -275,8 +279,9 @@ std::string BuildPrompt(const std::string &npc, const std::string &playerText)
 	p << "Liberdade: pode improvisar pensamentos, opinioes e planos, coerentes com o mundo de Diablo 1 e seu papel.\n";
 	p << "Regras: nao cite IA/mod/codigo/computador; nao quebre a quarta parede; mantenha tom do personagem.\n";
 	p << "Voce pode propor criar equipamento, curar, identificar, vender, orientar/mestrear quest ou conversar com outro NPC, mas apenas como intencao no campo action.\n";
+	p << "Se voce disser que esta dando/criando/entregando um item ao jogador, use action.type=create_item e coloque o nome do item em action.detail (ex: espada, arco, pocao de mana, escudo).\n";
 	p << "Memoria recente:\n" << (mem.str().empty() ? "(sem historico)\n" : mem.str());
-	p << "Responda APENAS JSON valido: {\"speaker\":\"" << npc << "\",\"speech\":\"...\",\"action\":{\"type\":\"none|offer_service|create_item|heal|identify|quest_master|trade|rumor|talk_to_npc\",\"detail\":\"...\",\"target_npc\":\"\"}}\n";
+	p << "Responda APENAS JSON valido: {\"speaker\":\"" << npc << "\",\"speech\":\"...\",\"action\":{\"type\":\"none|offer_service|create_item|heal|identify|quest_master|trade|rumor|talk_to_npc\",\"detail\":\"nome do item ou detalhe\",\"target_npc\":\"\"}}\n";
 	p << "Jogador: " << playerText << "\n";
 	return p.str();
 }
@@ -316,6 +321,97 @@ std::string HttpPostOllama(const std::string &jsonBody, std::string &err)
 }
 #endif
 
+bool ContainsAny(std::string_view text, std::initializer_list<std::string_view> needles)
+{
+	for (std::string_view needle : needles) {
+		if (text.find(needle) != std::string_view::npos)
+			return true;
+	}
+	return false;
+}
+
+/**
+ * @brief Maps a free-form NPC item request to a safe, real Diablo item index.
+ *
+ * The mapping is intentionally conservative: it only returns items that exist in
+ * the base item tables and can be created/placed by normal inventory code.
+ */
+_item_indexes GuessRequestedItemIndex(const std::string &npc, const std::string &requestText)
+{
+	const std::string text = ToLowerAscii(requestText);
+
+	// Potions / consumables (common "give me something" requests).
+	if (ContainsAny(text, { "mana", "blue potion", "pocao de mana", "poção de mana" })) {
+		if (ContainsAny(text, { "full", "cheia", "maior", "grande" }))
+			return IDI_FULLMANA;
+		return IDI_MANA;
+	}
+	if (ContainsAny(text, { "heal", "life", "health", "cura", "vida", "pocao", "poção", "healing" })) {
+		if (ContainsAny(text, { "full", "cheia", "maior", "grande" }))
+			return IDI_FULLHEAL;
+		return IDI_HEAL;
+	}
+	if (ContainsAny(text, { "elixir", "elixir" }))
+		return IDI_SPECELIX;
+	if (ContainsAny(text, { "scroll", "pergaminho" }))
+		return IDI_PORTAL;
+	if (ContainsAny(text, { "gold", "ouro", "dinheiro" }))
+		return IDI_GOLD;
+
+	// Weapons / equipment (restricted to safe, non-quest base item indexes).
+	if (ContainsAny(text, { "bow", "arco" }))
+		return IDI_SHORT_BATTLE_BOW;
+	if (ContainsAny(text, { "staff", "cajado", "bastao", "bastão" }))
+		return IDI_SHORTSTAFF;
+	if (ContainsAny(text, { "dagger", "adaga", "faca" }))
+		return IDI_BARDDAGGER;
+	if (ContainsAny(text, { "axe", "machado", "mace", "hammer", "martelo", "clava", "club", "maça" }))
+		return IDI_WARRCLUB;
+	if (ContainsAny(text, { "sword", "espada", "lamina", "lâmina", "blade" }))
+		return IDI_BARDSWORD;
+	if (ContainsAny(text, { "shield", "escudo" }))
+		return IDI_WARRSHLD;
+	// Generic equipment requests fall back to a safe weapon for the smith.
+	if (ContainsAny(text, { "armor", "armour", "armadura", "helm", "helmet", "elmo", "capacete", "ring", "anel", "amulet", "amuleto", "weapon", "arma", "equip" }))
+		return IDI_BARDSWORD;
+
+	// NPC-specific sensible defaults.
+	if (npc == "Griswold")
+		return IDI_BARDSWORD;
+	if (npc == "Pepin")
+		return IDI_HEAL;
+	if (npc == "Adria")
+		return IDI_MANA;
+	if (npc == "Wirt")
+		return IDI_GOLD;
+	return IDI_HEAL;
+}
+
+/**
+ * @brief Creates and places a real item in the player's inventory.
+ *
+ * Uses the normal item initialization path so the item has valid stats/name.
+ * Returns the created item name, or empty string when it could not be placed.
+ */
+std::string GiveItemToPlayer(Player &player, _item_indexes idx, int level)
+{
+	Item item;
+	GetItemAttrs(item, idx, level);
+	SetupAllItems(player, item, idx, AdvanceRndSeed(), std::max(1, level), 1, true, false);
+	item._iIdentified = true;
+	item._iCreateInfo = idx;
+
+	if (!CanFitItemInInventory(player, item))
+		return {};
+
+	if (AutoPlaceItemInInventory(player, item, true)) {
+		// AutoPlaceItemInInventory copies into inventory; the generated name is stored on the item.
+		const char *name = item._iIName[0] != '\0' ? item._iIName : item._iName;
+		return std::string(name);
+	}
+	return {};
+}
+
 PendingResult DoAsk(const std::string &npc, const std::string &playerText)
 {
 	PendingResult r;
@@ -347,35 +443,58 @@ PendingResult DoAsk(const std::string &npc, const std::string &playerText)
 #endif
 }
 
+/**
+ * @brief Applies only safe, real game actions requested by the NPC.
+ *
+ * This never mutates quests or global story state. It only performs actions that
+ * are reversible/benign in normal gameplay (heal, identify, place an item).
+ */
 void ApplySafeAction(const PendingResult &r)
 {
-	// Minimal safe, in-game actions. No quest-state mutation.
 	const std::string type = ToLowerAscii(r.actionType);
 	Player &player = *MyPlayer;
+
 	if (type == "heal" && g_activeNpcId == TOWN_HEALER) {
 		player._pHitPoints = player._pMaxHP;
 		player._pHPBase = player._pMaxHPBase;
 		EventPlrMsg("Pepin cuidou de suas feridas.", UiFlags::ColorWhitegold);
-	} else if (type == "identify" && g_activeNpcId == TOWN_STORY) {
+		return;
+	}
+
+	if (type == "identify" && g_activeNpcId == TOWN_STORY) {
 		bool identified = false;
 		for (int i = 0; i < player._pNumInv; i++) {
 			if (!player.InvList[i].isEmpty() && player.InvList[i]._iMagical != ITEM_QUALITY_NORMAL && !player.InvList[i]._iIdentified) {
 				player.InvList[i]._iIdentified = true;
 				identified = true;
+				CalcPlrInv(player, true);
+				EventPlrMsg(StrCat("Cain identificou: ", player.InvList[i]._iIName), UiFlags::ColorWhitegold);
 				break;
 			}
 		}
-		if (identified) EventPlrMsg("Cain identificou um item do seu inventario.", UiFlags::ColorWhitegold);
-	} else if (type == "create_item" && g_activeNpcId == TOWN_SMITH) {
-		// Give a small helpful item (healing potion) as a tangible, safe forge gift.
-		Item item;
-		GetItemAttrs(item, IDI_HEAL, 1);
-		item._iIdentified = true;
-		if (AutoPlaceItemInInventory(player, item, true)) {
-			EventPlrMsg("Griswold lhe entregou uma pocao preparada na forja.", UiFlags::ColorWhitegold);
-		}
+		if (!identified)
+			EventPlrMsg("Cain: nao encontrei item magico para identificar.", UiFlags::ColorWhite);
+		return;
 	}
-	// quest_master / trade / talk_to_npc: kept as narrative intent in chat (no unsafe engine mutation).
+
+	// Item creation is limited to NPCs whose role credibly provides items.
+	const bool canCreateItem = g_activeNpcId == TOWN_SMITH || g_activeNpcId == TOWN_WITCH || g_activeNpcId == TOWN_HEALER
+	    || g_activeNpcId == TOWN_STORY || g_activeNpcId == TOWN_PEGBOY;
+	if (type == "create_item" && canCreateItem) {
+		const std::string request = r.actionDetail.empty() ? r.playerText : r.actionDetail;
+		const _item_indexes idx = GuessRequestedItemIndex(r.npc, request);
+		const int level = std::clamp(static_cast<int>(player.getCharacterLevel()), 1, 30);
+		const std::string createdName = GiveItemToPlayer(player, idx, level);
+		if (!createdName.empty()) {
+			CalcPlrInv(player, true);
+			EventPlrMsg(StrCat(r.npc, " entregou: ", createdName), UiFlags::ColorWhitegold);
+		} else {
+			EventPlrMsg(StrCat(r.npc, ": nao consegui colocar o item no inventario (sem espaco)."), UiFlags::ColorRed);
+		}
+		return;
+	}
+
+	// quest_master / trade / rumor / talk_to_npc: narrative intent only (no unsafe engine mutation).
 }
 
 void StartAsyncAsk(std::string npc, std::string playerText)
@@ -428,11 +547,11 @@ void PollPendingResponse()
 		std::lock_guard<std::mutex> lock(g_mutex);
 		AppendHistory(r->npc, { "player", r->playerText, "", "" });
 		AppendHistory(r->npc, { "npc", r->speech, r->actionType, r->actionDetail });
+		// Keep the full response visible in the FreeChat screen until Enter.
+		g_pendingReply = StrCat(r->npc, ": ", r->speech);
 		g_status.clear();
 	}
 	ApplySafeAction(*r);
-	// Show response in game chat/log.
-	EventPlrMsg(StrCat(r->npc, ": ", r->speech), UiFlags::ColorWhitegold);
 }
 
 bool IsBusy() { return g_busy.load(); }
@@ -460,6 +579,24 @@ std::vector<std::string> GetHistoryPreview(size_t maxItems)
 		out.push_back((m.role == "player" ? std::string("Voce: ") : (g_activeNpc + ": ")) + m.text);
 	}
 	return out;
+}
+
+std::string GetPendingResponseText()
+{
+	std::lock_guard<std::mutex> lock(g_mutex);
+	return g_pendingReply;
+}
+
+bool HasPendingResponse()
+{
+	std::lock_guard<std::mutex> lock(g_mutex);
+	return !g_pendingReply.empty();
+}
+
+void AcknowledgePendingResponse()
+{
+	std::lock_guard<std::mutex> lock(g_mutex);
+	g_pendingReply.clear();
 }
 
 void OpenChatPrompt()
